@@ -309,7 +309,8 @@ namespace NutriculaInstaller
                 string[] libraryFiles =
                 {
                     "NutriculaLicenseCheck32.dll", "NutriculaLicenseCheck64.dll",
-                    "MachineId32.dll", "MachineId64.dll"
+                    "MachineId32.dll", "MachineId64.dll",
+                    "ChartCursor.dll", "ChartCursorLoader.dll"
                 };
 
                 foreach (TerminalInfo terminal in terminals)
@@ -567,7 +568,8 @@ namespace NutriculaInstaller
                 string[] libraryFiles =
                 {
                     "NutriculaLicenseCheck32.dll", "NutriculaLicenseCheck64.dll",
-                    "MachineId32.dll", "MachineId64.dll"
+                    "MachineId32.dll", "MachineId64.dll",
+                    "ChartCursor.dll", "ChartCursorLoader.dll"
                 };
                 foreach (TerminalInfo terminal in terminals)
                 {

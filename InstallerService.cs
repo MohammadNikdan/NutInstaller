@@ -522,6 +522,16 @@ namespace NutriculaInstaller
             ResourceItem resLicenseDll64 = new ResourceItem("NutriculaLicenseCheck64.dll", "NutriculaInstaller.Assets.NutriculaLicenseCheck64.dll");
             ResourceItem resMachineId32 = new ResourceItem("MachineId32.dll", "NutriculaInstaller.Assets.MachineId32.dll");
             ResourceItem resMachineId64 = new ResourceItem("MachineId64.dll", "NutriculaInstaller.Assets.MachineId64.dll");
+            // Chart cursor pair (embedded from UIAssets). Like the License Check DLL these must
+            // match the terminal's bitness (MT4=32-bit, MT5=64-bit) and go into the same Libraries
+            // folder, but they are installed under the SAME file names on both platforms
+            // (ChartCursor.dll / ChartCursorLoader.dll - the 32/64 suffix is dropped on copy).
+            ResourceItem resChartCursor32 = new ResourceItem("ChartCursor32.dll", "NutriculaInstaller.UIAssets.ChartCursor32.dll");
+            ResourceItem resChartCursor64 = new ResourceItem("ChartCursor64.dll", "NutriculaInstaller.UIAssets.ChartCursor64.dll");
+            ResourceItem resChartCursorLoader32 = new ResourceItem("ChartCursorLoader32.dll", "NutriculaInstaller.UIAssets.ChartCursorLoader32.dll");
+            ResourceItem resChartCursorLoader64 = new ResourceItem("ChartCursorLoader64.dll", "NutriculaInstaller.UIAssets.ChartCursorLoader64.dll");
+            const string chartCursorInstalledName = "ChartCursor.dll";
+            const string chartCursorLoaderInstalledName = "ChartCursorLoader.dll";
 
             // --- The Coordinator (the user-session Broker) + its signed
             // manifest - installed ONCE per machine (not per-terminal, per
@@ -547,7 +557,7 @@ namespace NutriculaInstaller
             ResourceItem resBroker64 = new ResourceItem("NutriculaLicenseBroker64.exe", "NutriculaInstaller.Assets.NutriculaLicenseBroker64.exe");
             ResourceItem resManifest = new ResourceItem("manifest.txt", "NutriculaInstaller.Assets.manifest.txt");
 
-            int totalOperations = terminals.Count * 3 + 1; // +1 for the one-time Coordinator install (not per-terminal)
+            int totalOperations = terminals.Count * 5 + 1; // +1 for the one-time Coordinator install (not per-terminal)
             int completed = 0;
             int allSucceededFlag = 1;
             int succeededCount = 0;
@@ -595,6 +605,24 @@ namespace NutriculaInstaller
                     VerifyInstalledFile(Path.Combine(terminal.LibrariesPath, licenseDll.FileName));
                     VerifyInstalledFile(Path.Combine(terminal.LibrariesPath, machineIdDll.FileName));
                     log("Copied " + licenseDll.FileName + " + " + machineIdDll.FileName + " -> " + terminal.LibrariesPath);
+
+                    lock (progressLock)
+                    {
+                        completed += 2;
+                        progress.Report(new ProgressUpdate(completed, totalOperations));
+                    }
+
+                    // Chart cursor DLL + its loader, matching this terminal's bitness, into the
+                    // same Libraries folder under bitness-free names. REQUIRED, exactly like the
+                    // files above: a failure propagates to this terminal's catch block below.
+                    ResourceItem chartCursorDll = terminal.Type == TerminalType.MT4 ? resChartCursor32 : resChartCursor64;
+                    ResourceItem chartCursorLoaderDll = terminal.Type == TerminalType.MT4 ? resChartCursorLoader32 : resChartCursorLoader64;
+
+                    await CopyEmbeddedResourceAsync(chartCursorDll, terminal.LibrariesPath, token, overrideFileName: chartCursorInstalledName).ConfigureAwait(true);
+                    await CopyEmbeddedResourceAsync(chartCursorLoaderDll, terminal.LibrariesPath, token, overrideFileName: chartCursorLoaderInstalledName).ConfigureAwait(true);
+                    VerifyInstalledFile(Path.Combine(terminal.LibrariesPath, chartCursorInstalledName));
+                    VerifyInstalledFile(Path.Combine(terminal.LibrariesPath, chartCursorLoaderInstalledName));
+                    log("Copied " + chartCursorInstalledName + " + " + chartCursorLoaderInstalledName + " -> " + terminal.LibrariesPath);
 
                     lock (progressLock)
                     {
