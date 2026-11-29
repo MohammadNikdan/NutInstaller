@@ -50,6 +50,12 @@ namespace NutriculaInstaller
         [STAThread]
         private static void Main(string[] args)
         {
+#if NET6_0_OR_GREATER
+            // Mac/Linux (self-contained) build only: render at the real screen
+            // DPI instead of letting Wine stretch a 96-dpi window (blurry).
+            // Must run before any window or MessageBox is created. See UiScale.
+            UiScale.Initialize();
+#endif
             // The copy of this same .exe that RegisterUninstaller places at
             // <install dir>\Uninstall.exe (and that the "Apps & Features"
             // entry's UninstallString points to) is launched with this one

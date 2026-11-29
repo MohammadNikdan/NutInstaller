@@ -130,12 +130,26 @@ namespace NutriculaInstaller
         // OnUninstallTapped, ShowResult, and OnTryAgainTapped.
         private bool isUninstallRun;
 
+#if NET6_0_OR_GREATER
+        // True only while UiScale.ScaleTree runs at startup (Mac/Linux build).
+        private bool scalingLayout;
+#endif
+
         private static readonly Color Brand = UiHelpers.BrandColor;
 
         public MainForm()
         {
             InitializeForm();
             BuildUi();
+#if NET6_0_OR_GREATER
+            // Mac/Linux build only: everything above was laid out in 96-dpi design
+            // pixels; scale that geometry to the real DPI once, now that it is built
+            // (see UiScale). Does nothing at 96 dpi, and does not exist on Windows.
+            scalingLayout = true;
+            try { UiScale.ScaleTree(this); }
+            finally { scalingLayout = false; }
+            FitPagesToContentHost();
+#endif
             ShowPage(pageSelect);
             BuildSplashOverlay();
             RefreshUninstallButtonVisibilityAsync();
@@ -146,6 +160,31 @@ namespace NutriculaInstaller
             // there is something painted for them to run behind.
             Shown += delegate { RunStartupChecks(); };
         }
+
+#if NET6_0_OR_GREATER
+        /// <summary>
+        /// Mac/Linux build only. After every piece (header, footer, padding, pages) has been
+        /// scaled and rounded on its own, their sum can differ from the scaled window height
+        /// by a pixel or two at non-integer scale factors (e.g. 125%), which would make
+        /// contentHost show a scrollbar nobody asked for. So the page height is recomputed
+        /// here from the REAL scaled header/footer/padding at the full design window height -
+        /// exactly the space contentHost has on a normal screen - so rounding can never leave
+        /// a leftover. On a short screen (clamped window) the pages stay taller than
+        /// contentHost, so the intended scrollbar still appears there.
+        /// </summary>
+        private void FitPagesToContentHost()
+        {
+            if (UiScale.Factor == 1f) return;
+
+            int pageHeight = UiScale.S(DesignClientHeight) - header.Height - footer.Height
+                - contentHost.Padding.Top - contentHost.Padding.Bottom;
+            if (pageHeight <= 0) return;
+
+            pageSelect.Height = pageHeight;
+            pageCredentials.Height = pageHeight;
+            pageProgress.Height = pageHeight;
+        }
+#endif
 
         // =====================================================================
         // Startup splash overlay + the checks it covers (2026 UX fix - see
@@ -166,7 +205,8 @@ namespace NutriculaInstaller
             Controls.Add(splashOverlay);
             splashOverlay.BringToFront();
 
-            splashSpinner = new CircularSpinner { Size = new Size(48, 48) };
+            // Built AFTER UiScale.ScaleTree, so everything here is in real pixels.
+            splashSpinner = new CircularSpinner { Size = UiScale.S(new Size(48, 48)) };
             splashOverlay.Controls.Add(splashSpinner);
 
             splashCaption = new Label
@@ -181,10 +221,10 @@ namespace NutriculaInstaller
 
             splashSpinner.Location = new Point(
                 (splashOverlay.Width - splashSpinner.Width) / 2,
-                (splashOverlay.Height - splashSpinner.Height) / 2 - 14);
+                (splashOverlay.Height - splashSpinner.Height) / 2 - UiScale.S(14));
             splashCaption.Location = new Point(
                 (splashOverlay.Width - splashCaption.Width) / 2,
-                splashSpinner.Bottom + 14);
+                splashSpinner.Bottom + UiScale.S(14));
 
             splashSpinner.StartSpinning();
 
@@ -445,11 +485,11 @@ namespace NutriculaInstaller
             const int DesignClientWidth = 760;
             const int ChromeAndMarginAllowance = 90; // title bar + borders + breathing room
             const int MinUsableClientHeight = 360; // never clamp below a height that would itself hide the footer
-            int workingAreaHeight = Screen.PrimaryScreen.WorkingArea.Height;
+            int workingAreaHeight = UiScale.L(Screen.PrimaryScreen.WorkingArea.Height); // design (96-dpi) pixels
             int clampedClientHeight = Math.Min(DesignClientHeight, Math.Max(MinUsableClientHeight, workingAreaHeight - ChromeAndMarginAllowance));
 
-            ClientSize = new Size(DesignClientWidth, clampedClientHeight);
-            MinimumSize = new Size(DesignClientWidth, clampedClientHeight);
+            ClientSize = UiScale.S(new Size(DesignClientWidth, clampedClientHeight));
+            MinimumSize = UiScale.S(new Size(DesignClientWidth, clampedClientHeight));
             BackColor = UiHelpers.Background;
             Font = new Font("Segoe UI", 9f);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -556,6 +596,15 @@ namespace NutriculaInstaller
                 SizeMode = PictureBoxSizeMode.Zoom,
                 BackColor = Brand
             };
+#if NET6_0_OR_GREATER
+            if (UiScale.Factor != 1f)
+            {
+                // High-DPI: pick the sharpest frame of the icon for the larger logo.
+                try { using (Icon sized = new Icon(appIcon, UiScale.S(new Size(40, 40)))) logo.Image = sized.ToBitmap(); }
+                catch { try { logo.Image = appIcon.ToBitmap(); } catch { } }
+            }
+            else
+#endif
             try { logo.Image = appIcon.ToBitmap(); } catch { }
             header.Controls.Add(logo);
 
@@ -581,7 +630,8 @@ namespace NutriculaInstaller
                 Location = new Point(81, 46)
             };
             header.Controls.Add(title);
-            title.Location = new Point(brand.Left + (brand.Width - title.Width) / 2, 46);
+            // (Measured label widths are real pixels; the geometry here is in design pixels.)
+            title.Location = new Point(brand.Left + (UiScale.L(brand.Width) - UiScale.L(title.Width)) / 2, 46);
 
             // Right side of the header: a small credit line plus quick links to the
             // website and Telegram support, so that space isn't left empty.
@@ -594,7 +644,7 @@ namespace NutriculaInstaller
                 BackColor = Color.Transparent
             };
             header.Controls.Add(byLabel);
-            byLabel.Location = new Point(ClientSize.Width - 20 - byLabel.Width, 16);
+            byLabel.Location = new Point(UiScale.L(ClientSize.Width) - 20 - UiScale.L(byLabel.Width), 16);
 
             HeaderIconButton webButton;
             HeaderIconButton chatButton;
@@ -603,7 +653,7 @@ namespace NutriculaInstaller
                 // with equal spacing before, between, and after (space-evenly), rather
                 // than right-aligning them against the header edge.
                 const int buttonSize = 34;
-                float gap = (byLabel.Width - buttonSize * 2) / 3f;
+                float gap = (UiScale.L(byLabel.Width) - buttonSize * 2) / 3f;
                 if (gap < 4f) gap = 4f;
 
                 int rowLeft = byLabel.Left;
@@ -660,7 +710,7 @@ namespace NutriculaInstaller
             const int uninstallButtonWidth = 180;
             uninstallButton = new MaterialButton("Uninstall Nutricula", UiHelpers.GlyphCancel, ButtonKind.Text)
             {
-                Location = new Point(ClientSize.Width - 28 - uninstallButtonWidth, 14),
+                Location = new Point(UiScale.L(ClientSize.Width) - 28 - uninstallButtonWidth, 14),
                 Size = new Size(uninstallButtonWidth, 40),
                 UseCircularIcon = false,
                 TextColor = UiHelpers.TextMuted,
@@ -763,11 +813,12 @@ namespace NutriculaInstaller
             credentialsCard.Paint += delegate (object sender, PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                Size logical = UiScale.BeginPaint(e.Graphics, credentialsCard); // design pixels (== real size on Windows)
                 // Paint the page background first so the corners outside the rounded
                 // shape blend with the page instead of showing a square white patch.
                 using (Brush pageBrush = new SolidBrush(UiHelpers.Background))
-                    e.Graphics.FillRectangle(pageBrush, credentialsCard.ClientRectangle);
-                UiHelpers.DrawRounded(e.Graphics, new Rectangle(0, 0, credentialsCard.Width - 1, credentialsCard.Height - 1), 14, UiHelpers.Surface, UiHelpers.Border);
+                    e.Graphics.FillRectangle(pageBrush, new Rectangle(0, 0, logical.Width, logical.Height));
+                UiHelpers.DrawRounded(e.Graphics, new Rectangle(0, 0, logical.Width - 1, logical.Height - 1), 14, UiHelpers.Surface, UiHelpers.Border);
             };
             page.Controls.Add(credentialsCard);
 
@@ -845,14 +896,15 @@ namespace NutriculaInstaller
             credentialsPromoImage.Visible = !showTransfer;
 
             int cardHeight = showTransfer ? CredentialsCardHeightTransfer : CredentialsCardHeightBase;
-            credentialsCard.Size = new Size(PageWidth, cardHeight);
+            // Runtime layout: UiScale.S converts design pixels to real pixels (identity on Windows).
+            credentialsCard.Size = UiScale.S(new Size(PageWidth, cardHeight));
             credentialsCard.Invalidate();
 
-            helperLabel.Location = new Point(18, showTransfer ? 252 : 172);
+            helperLabel.Location = new Point(UiScale.S(18), UiScale.S(showTransfer ? 252 : 172));
 
-            int buttonsY = credentialsCard.Top + cardHeight + 20;
+            int buttonsY = credentialsCard.Top + UiScale.S(cardHeight + 20);
             backButton.Location = new Point(0, buttonsY);
-            installButton.Location = new Point(PageWidth - 170, buttonsY);
+            installButton.Location = new Point(UiScale.S(PageWidth - 170), buttonsY);
         }
 
         private Panel BuildFieldWrap(Action<Graphics, RectangleF, Color> iconDrawer, Point location, int width, out TextBox textBox)
@@ -861,7 +913,8 @@ namespace NutriculaInstaller
             wrap.Paint += delegate (object sender, PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                UiHelpers.DrawRounded(e.Graphics, new Rectangle(0, 0, wrap.Width - 1, wrap.Height - 1), 10, UiHelpers.Surface, UiHelpers.Border);
+                Size logical = UiScale.BeginPaint(e.Graphics, wrap);
+                UiHelpers.DrawRounded(e.Graphics, new Rectangle(0, 0, logical.Width - 1, logical.Height - 1), 10, UiHelpers.Surface, UiHelpers.Border);
             };
 
             // Drawn as a plain vector icon (not the "Segoe MDL2 Assets" icon font, which
@@ -876,8 +929,9 @@ namespace NutriculaInstaller
             icon.Paint += delegate (object sender, PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                Size logical = UiScale.BeginPaint(e.Graphics, icon);
                 if (iconDrawer != null)
-                    iconDrawer(e.Graphics, new RectangleF(0, 0, icon.Width, icon.Height), UiHelpers.TextMuted);
+                    iconDrawer(e.Graphics, new RectangleF(0, 0, logical.Width, logical.Height), UiHelpers.TextMuted);
             };
             wrap.Controls.Add(icon);
 
@@ -947,7 +1001,15 @@ namespace NutriculaInstaller
             page.Controls.Add(resultPanel);
             // Fixed-size children (badge, buttons) can't self-center via Anchor, so redo
             // their centering whenever this panel's width changes (including on window resize).
-            resultPanel.Resize += delegate { LayoutResultButtons(lastResultSuccess); };
+            resultPanel.Resize += delegate
+            {
+#if NET6_0_OR_GREATER
+                // UiScale.ScaleTree resizes this panel once at startup; the buttons are
+                // scaled by that same pass, so don't re-lay them out (and double-scale) now.
+                if (scalingLayout) return;
+#endif
+                LayoutResultButtons(lastResultSuccess);
+            };
 
             resultBadge = new ResultBadge { Location = new Point((PageWidth - 84) / 2, 0) };
             resultPanel.Controls.Add(resultBadge);
@@ -1176,14 +1238,14 @@ namespace NutriculaInstaller
                 dialog.StartPosition = FormStartPosition.CenterParent;
                 dialog.MinimizeBox = false;
                 dialog.MaximizeBox = false;
-                dialog.ClientSize = new Size(460, 220);
+                dialog.ClientSize = UiScale.S(new Size(460, 220));
 
                 var label = new Label
                 {
                     Text = message,
                     AutoSize = false,
-                    Location = new Point(20, 20),
-                    Size = new Size(420, 120),
+                    Location = new Point(UiScale.S(20), UiScale.S(20)),
+                    Size = UiScale.S(new Size(420, 120)),
                     TextAlign = ContentAlignment.TopLeft
                 };
                 dialog.Controls.Add(label);
@@ -1191,8 +1253,8 @@ namespace NutriculaInstaller
                 var yesButton = new Button
                 {
                     Text = yesButtonText,
-                    Size = new Size(420, 32),
-                    Location = new Point(20, 150),
+                    Size = UiScale.S(new Size(420, 32)),
+                    Location = new Point(UiScale.S(20), UiScale.S(150)),
                     DialogResult = DialogResult.Yes
                 };
                 dialog.Controls.Add(yesButton);
@@ -1200,8 +1262,8 @@ namespace NutriculaInstaller
                 var noButton = new Button
                 {
                     Text = noButtonText,
-                    Size = new Size(420, 32),
-                    Location = new Point(20, 186),
+                    Size = UiScale.S(new Size(420, 32)),
+                    Location = new Point(UiScale.S(20), UiScale.S(186)),
                     DialogResult = DialogResult.No
                 };
                 dialog.Controls.Add(noButton);
@@ -1280,21 +1342,21 @@ namespace NutriculaInstaller
                 Size measured = TextRenderer.MeasureText(
                     text,
                     resultMessageLabel.Font,
-                    new Size(w - 24, int.MaxValue),
+                    new Size(w - UiScale.S(24), int.MaxValue),
                     TextFormatFlags.WordBreak |
                     TextFormatFlags.HorizontalCenter |
                     TextFormatFlags.NoPadding);
             
-                messageHeight = measured.Height + 2;
+                messageHeight = measured.Height + UiScale.S(2);
             
-                const int maxMessageHeight = 170;
+                int maxMessageHeight = UiScale.S(170);
                 if (messageHeight > maxMessageHeight)
                     messageHeight = maxMessageHeight;
             
                 resultMessageLabel.Size = new Size(w, messageHeight);
             }
             
-            int buttonY = resultMessageLabel.Top + messageHeight + (success ? 12 : 23);
+            int buttonY = resultMessageLabel.Top + messageHeight + UiScale.S(success ? 12 : 23);
 
             if (success)
             {
@@ -1302,7 +1364,7 @@ namespace NutriculaInstaller
                 if (resultSummaryLabel != null) resultSummaryLabel.Visible = !isUninstallRun;
 
                 finishButton.Text2 = "Finish";
-                finishButton.Size = new Size(180, 46);
+                finishButton.Size = UiScale.S(new Size(180, 46));
                 finishButton.Location = new Point((w - finishButton.Width) / 2, buttonY);
             }
             else
@@ -1310,10 +1372,10 @@ namespace NutriculaInstaller
                 if (resultSummaryLabel != null) resultSummaryLabel.Visible = false;
 
                 finishButton.Text2 = "Close";
-                finishButton.Size = new Size(170, 46);
-                tryAgainButton.Size = new Size(170, 46);
+                finishButton.Size = UiScale.S(new Size(170, 46));
+                tryAgainButton.Size = UiScale.S(new Size(170, 46));
 
-                const int gap = 14;
+                int gap = UiScale.S(14);
                 int totalWidth = tryAgainButton.Width + gap + finishButton.Width;
                 int startX = (w - totalWidth) / 2;
 

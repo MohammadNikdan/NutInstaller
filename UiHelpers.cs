@@ -183,6 +183,35 @@ namespace NutriculaInstaller
             return new Font(IconFontName, size, FontStyle.Regular, GraphicsUnit.Point);
         }
 
+        // Fonts used INSIDE custom OnPaint code. On the Windows build these are
+        // exactly the same point-sized fonts as before. In the Mac/Linux
+        // (self-contained) build, drawing happens under a Graphics scale
+        // transform (see UiScale.BeginPaint), so the font must be specified in
+        // 96-dpi pixels there - otherwise GDI+ would apply the screen DPI to a
+        // point size AND the transform on top of it, making the text twice too big.
+        public static Font PaintFont(string family, float pointSize, FontStyle style = FontStyle.Regular)
+        {
+#if NET6_0_OR_GREATER
+            if (UiScale.Factor != 1f)
+                return new Font(family, pointSize * 96f / 72f, style, GraphicsUnit.Pixel);
+#endif
+            return new Font(family, pointSize, style, GraphicsUnit.Point);
+        }
+
+        public static Font PaintFont(Font source)
+        {
+#if NET6_0_OR_GREATER
+            if (UiScale.Factor != 1f)
+                return new Font(source.FontFamily, source.SizeInPoints * 96f / 72f, source.Style, GraphicsUnit.Pixel);
+#endif
+            return (Font)source.Clone();
+        }
+
+        public static Font IconPaintFont(float pointSize)
+        {
+            return PaintFont(IconFontName, pointSize, FontStyle.Regular);
+        }
+
         public static Color Darken(Color c, float amount)
         {
             return Color.FromArgb(c.A,
@@ -248,7 +277,7 @@ namespace NutriculaInstaller
             float fontSize = maxFontSize;
             while (fontSize > 6f)
             {
-                using (Font candidate = new Font("Segoe UI Semibold", fontSize, FontStyle.Bold, GraphicsUnit.Point))
+                using (Font candidate = PaintFont("Segoe UI Semibold", fontSize, FontStyle.Bold))
                 {
                     if (g.MeasureString(text, candidate).Width <= maxWidth)
                         return fontSize;
@@ -288,7 +317,7 @@ namespace NutriculaInstaller
                 g.FillEllipse(b, rect);
             if (string.IsNullOrEmpty(text)) return;
 
-            using (Font f = new Font("Segoe UI Semibold", fontSize, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font f = PaintFont("Segoe UI Semibold", fontSize, FontStyle.Bold))
             using (Brush fb = new SolidBrush(fg))
             using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
@@ -306,7 +335,7 @@ namespace NutriculaInstaller
                 g.DrawEllipse(p, Rectangle.Inflate(rect, -1, -1));
             if (string.IsNullOrEmpty(text)) return;
 
-            using (Font f = new Font("Segoe UI Semibold", fontSize, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font f = PaintFont("Segoe UI Semibold", fontSize, FontStyle.Bold))
             using (Brush fb = new SolidBrush(accent))
             using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
@@ -321,7 +350,7 @@ namespace NutriculaInstaller
             using (Brush b = new SolidBrush(bg))
                 g.FillEllipse(b, rect);
             if (string.IsNullOrEmpty(glyph)) return;
-            using (Font f = IconFont(glyphSize))
+            using (Font f = IconPaintFont(glyphSize))
             using (Brush fb = new SolidBrush(fg))
             using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
@@ -713,6 +742,12 @@ namespace NutriculaInstaller
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+            // Logical (96-dpi) size; identical to the real size on the Windows build.
+            // See UiScale.BeginPaint. These locals deliberately shadow the properties.
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
+
             Color cardFill = pressed ? Color.FromArgb(247, 248, 251) : (hovering ? Color.FromArgb(250, 251, 253) : UiHelpers.Surface);
             Color cardBorder = hovering ? UiHelpers.BrandColor : UiHelpers.Border;
 
@@ -721,7 +756,7 @@ namespace NutriculaInstaller
             // rounded path (a "square white corner" behind the rounded card).
             Color pageBg = Parent != null ? Parent.BackColor : UiHelpers.Background;
             using (Brush pageBrush = new SolidBrush(pageBg))
-                g.FillRectangle(pageBrush, ClientRectangle);
+                g.FillRectangle(pageBrush, new Rectangle(0, 0, Width, Height));
 
             Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
             UiHelpers.DrawRounded(g, rect, 14, cardFill, cardBorder);
@@ -738,12 +773,12 @@ namespace NutriculaInstaller
             int textX = badgeRect.Right + 18;
             int textWidth = Width - textX - 46;
 
-            using (Font tf = new Font("Segoe UI Semibold", 10.5f))
+            using (Font tf = UiHelpers.PaintFont("Segoe UI Semibold", 10.5f))
             using (Brush tb = new SolidBrush(UiHelpers.TextDark))
             {
                 g.DrawString(title, tf, tb, new RectangleF(textX, 17, textWidth, 22));
             }
-            using (Font sf = new Font("Segoe UI", 8.7f))
+            using (Font sf = UiHelpers.PaintFont("Segoe UI", 8.7f))
             using (Brush sb = new SolidBrush(UiHelpers.TextMuted))
             {
                 g.DrawString(subtitle, sf, sb, new RectangleF(textX, 40, textWidth, 34));
@@ -811,9 +846,15 @@ namespace NutriculaInstaller
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+            // Logical (96-dpi) size; identical to the real size on the Windows build.
+            // See UiScale.BeginPaint. These locals deliberately shadow the properties.
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
+
             Color bg = Parent != null ? Parent.BackColor : UiHelpers.Background;
             using (Brush bgb = new SolidBrush(bg))
-                g.FillRectangle(bgb, ClientRectangle);
+                g.FillRectangle(bgb, new Rectangle(0, 0, Width, Height));
 
             Color fill;
             Color fg;
@@ -847,9 +888,10 @@ namespace NutriculaInstaller
                     using (Pen p = new Pen(border, 1f)) g.DrawPath(p, path);
             }
 
-            using (Font iconFont = UiHelpers.IconFont(10.5f))
+            using (Font iconFont = UiHelpers.IconPaintFont(10.5f))
+            using (Font textFont = UiHelpers.PaintFont(Font))
             {
-                SizeF textSize = string.IsNullOrEmpty(Text2) ? SizeF.Empty : g.MeasureString(Text2, Font);
+                SizeF textSize = string.IsNullOrEmpty(Text2) ? SizeF.Empty : g.MeasureString(Text2, textFont);
 
                 float iconBoxWidth = 0f;
                 float circleDiameter = 0f;
@@ -890,7 +932,7 @@ namespace NutriculaInstaller
                             }
                             else
                             {
-                                using (Font smallIconFont = UiHelpers.IconFont(circleDiameter * 0.42f))
+                                using (Font smallIconFont = UiHelpers.IconPaintFont(circleDiameter * 0.42f))
                                 using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                                 using (Brush whiteBrush = new SolidBrush(Color.White))
                                 {
@@ -911,7 +953,7 @@ namespace NutriculaInstaller
                             }
                         }
                     }
-                    g.DrawString(Text2, Font, fgb, startX + iconBoxWidth + gap, centerY - textSize.Height / 2f);
+                    g.DrawString(Text2, textFont, fgb, startX + iconBoxWidth + gap, centerY - textSize.Height / 2f);
                 }
             }
         }
@@ -979,6 +1021,11 @@ namespace NutriculaInstaller
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // Logical (96-dpi) size - see UiScale.BeginPaint (locals shadow the properties).
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
 
             Rectangle track = new Rectangle(0, 0, Width, Height);
             using (GraphicsPath trackPath = UiHelpers.RoundedPath(track, Height / 2))
@@ -1051,6 +1098,11 @@ namespace NutriculaInstaller
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
+            // Logical (96-dpi) size - see UiScale.BeginPaint (locals shadow the properties).
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
+
             const int thickness = 4;
             Rectangle track = new Rectangle(thickness / 2, thickness / 2, Width - thickness, Height - thickness);
 
@@ -1105,6 +1157,12 @@ namespace NutriculaInstaller
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            // Logical (96-dpi) size - see UiScale.BeginPaint (locals shadow the properties).
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
+
             Rectangle outer = new Rectangle(0, 0, Width, Height);
             using (Brush b = new SolidBrush(softColor))
                 g.FillEllipse(b, outer);
@@ -1149,9 +1207,14 @@ namespace NutriculaInstaller
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+            // Logical (96-dpi) size - see UiScale.BeginPaint (locals shadow the properties).
+            Size logical = UiScale.BeginPaint(g, this);
+            int Width = logical.Width;
+            int Height = logical.Height;
+
             Color pageBg = Parent != null ? Parent.BackColor : UiHelpers.BrandColor;
             using (Brush pageBrush = new SolidBrush(pageBg))
-                g.FillRectangle(pageBrush, ClientRectangle);
+                g.FillRectangle(pageBrush, new Rectangle(0, 0, Width, Height));
 
             if (pressed || hovering)
             {
@@ -1166,7 +1229,7 @@ namespace NutriculaInstaller
             }
             else
             {
-                using (Font f = UiHelpers.IconFont(12f))
+                using (Font f = UiHelpers.IconPaintFont(12f))
                 using (Brush fb = new SolidBrush(Color.White))
                 using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
@@ -1174,5 +1237,133 @@ namespace NutriculaInstaller
                 }
             }
         }
+    }
+    // ======================================================================
+    // Mac/Linux (self-contained build) high-DPI support.
+    //
+    // WHY: under Wine on a Retina Mac the prefix runs at 192 dpi. A
+    // DPI-unaware process gets its whole window rendered at 96 dpi and then
+    // stretched 2x by Wine, which is what made the installer look blurry.
+    // This class makes the process DPI-aware and provides the one scale
+    // factor the rest of the UI code uses to keep the original 96-dpi design
+    // (all the hand-written pixel positions) looking exactly the same, just
+    // drawn at native resolution.
+    //
+    // On the Windows (.NET Framework) build none of this exists at runtime:
+    // Factor is the constant 1 and every helper below just returns its input,
+    // so the Windows installer behaves exactly as before.
+    // Setting the environment variable NUTRICULA_HIDPI=0 turns it off on
+    // Mac/Linux as well (back to the previous behavior) - handy for comparing.
+    // ======================================================================
+    internal static class UiScale
+    {
+#if NET6_0_OR_GREATER
+        internal static float Factor = 1f;
+
+        /// <summary>Call once, first thing in Main, before any window/MessageBox exists.</summary>
+        internal static void Initialize()
+        {
+            try
+            {
+                string off = Environment.GetEnvironmentVariable("NUTRICULA_HIDPI");
+                if (off == "0") return;
+
+                Application.SetHighDpiMode(HighDpiMode.SystemAware);
+
+                float dpi;
+                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                    dpi = g.DpiX;
+
+                float f = dpi / 96f;
+                if (f < 1f || float.IsNaN(f) || float.IsInfinity(f)) f = 1f;
+                if (f > 4f) f = 4f;
+                // Snap to quarter steps so logical<->physical rounding stays tidy.
+                Factor = (float)Math.Round(f * 4f) / 4f;
+            }
+            catch
+            {
+                Factor = 1f;
+            }
+        }
+#else
+        internal const float Factor = 1f;
+#endif
+
+        /// <summary>Logical (96-dpi design) pixels -> real pixels.</summary>
+        public static int S(int logical)
+        {
+#if NET6_0_OR_GREATER
+            return (int)Math.Round(logical * Factor);
+#else
+            return logical;
+#endif
+        }
+
+        /// <summary>Real pixels -> logical (96-dpi design) pixels.</summary>
+        public static int L(int physical)
+        {
+#if NET6_0_OR_GREATER
+            return (int)Math.Round(physical / Factor);
+#else
+            return physical;
+#endif
+        }
+
+        public static Size S(Size logical)
+        {
+            return new Size(S(logical.Width), S(logical.Height));
+        }
+
+        /// <summary>
+        /// Called at the top of a custom OnPaint/Paint handler. Applies the scale
+        /// transform to the Graphics and returns the control's size in logical
+        /// (96-dpi design) pixels, so the existing drawing code - written for
+        /// 96 dpi - can keep using its own coordinates unchanged. On the Windows
+        /// build it changes nothing and simply returns the control's size.
+        /// </summary>
+        public static Size BeginPaint(Graphics g, Control control)
+        {
+#if NET6_0_OR_GREATER
+            if (Factor != 1f)
+            {
+                g.ScaleTransform(Factor, Factor);
+                return new Size(
+                    (int)Math.Ceiling(control.Width / Factor),
+                    (int)Math.Ceiling(control.Height / Factor));
+            }
+#endif
+            return control.Size;
+        }
+
+#if NET6_0_OR_GREATER
+        /// <summary>
+        /// Multiplies the hand-written 96-dpi geometry of an already-built control tree
+        /// (location, size, padding, margin) by the scale factor. Text and fonts are NOT
+        /// touched: they already render at the real DPI. Self-sizing labels keep their
+        /// own measured size.
+        /// </summary>
+        internal static void ScaleTree(Control root)
+        {
+            if (Factor == 1f || root == null) return;
+            foreach (Control c in root.Controls)
+            {
+                c.Margin = ScalePadding(c.Margin);
+                c.Padding = ScalePadding(c.Padding);
+
+                bool selfSizedLabel = c is Label && c.AutoSize;
+                if (!selfSizedLabel)
+                    c.Size = S(c.Size);
+                if (c.Dock == DockStyle.None)
+                    c.Location = new Point(S(c.Location.X), S(c.Location.Y));
+
+                ScaleTree(c);
+            }
+        }
+
+        private static Padding ScalePadding(Padding p)
+        {
+            return new Padding(S(p.Left), S(p.Top), S(p.Right), S(p.Bottom));
+        }
+#endif
     }
 }
