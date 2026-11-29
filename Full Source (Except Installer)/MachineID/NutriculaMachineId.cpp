@@ -452,90 +452,160 @@ static Signal MakeSignalUtf8(const wchar_t* name, const std::string& raw) {
 //   - CRT popen()/system() do NOT reach the real host shell - they go
 //     through Wine's own emulated cmd.exe, which cannot run Unix commands.
 //   - CreateProcessW with a direct Unix path (e.g. L"Z:\\bin\\sh") DOES
-//     launch the genuine host binary and returns its real output - also
-//     independently confirmed by the WineHQ project itself
-//     (forum.winehq.org/viewtopic.php?t=3179: "Native *NIX processes won't
-//     have process handle - they are run outside Wine").
+//     launch the genuine host binary - also independently confirmed by the
+//     WineHQ project itself (forum.winehq.org/viewtopic.php?t=3179: "Native
+//     *NIX processes won't have process handle - they are run outside
+//     Wine").
 //   - WaitForSingleObject and GetExitCodeProcess are UNRELIABLE for a
 //     process started this way - relying on either can make a fast command
 //     appear to take the ENTIRE timeout, or hang.
-//   - The reliable technique, confirmed by direct testing: redirect output
-//     to a file, have the command touch a SEPARATE marker file as its very
-//     last step, and poll only for the marker file's existence.
+//   - The reliable technique, confirmed by direct testing: have the command
+//     touch a SEPARATE marker file as its very last step, and poll only for
+//     the marker file's existence.
 //   - IMPORTANT: GetTempPathW() returns a Windows-side path (typically
 //     under C:\...\Temp) which does NOT correspond to the same physical
 //     file a shell command (addressing paths in Unix form) would write to
 //     - confirmed by direct testing, this mismatch silently breaks the
 //     marker-file wait. Z:\tmp\ is Wine's own standard mapping of the
 //     host's real /tmp, so both sides agree on the same physical file.
+//
+// FIX (2026, found from a real macOS report: every Free install failed with
+// the "device identity" error): this function used to hand the command's
+// output back by passing a Windows file handle as the child's stdout/stderr
+// (STARTF_USESTDHANDLES) and then reading that file. On the affected Mac
+// the host shell DID run and DID create the marker file, yet the output
+// file stayed at 0 bytes - the redirected handle never reached the host
+// process (a run-time trace showed the marker appearing within ~0.1 s and
+// the output file still being empty). Whether a Windows handle is honoured
+// as the stdio of a native Unix process is up to the Wine build and the
+// host OS, so it cannot be relied on.
+//
+// The command is therefore now run from a small script file that the HOST
+// shell itself redirects into the output file:
+//     { <command> } > /tmp/nutid_<token>.out 2>&1
+//     : > /tmp/nutid_<token>.done
+// Nothing depends on handle inheritance any more: the only things that
+// cross the Windows/Unix boundary are ordinary files under Z:\tmp\ (the same
+// mechanism the marker file already proved reliable). Running a script file
+// also removes every quoting problem of the old `sh -c "..."` command line
+// (nested quotes had to survive Windows command-line parsing AND shell
+// parsing), because the command line is now just `sh /tmp/<script>`.
+//
+// All three file names carry a random token and the script is created with
+// CREATE_NEW: /tmp is shared and world-writable, and the script is EXECUTED
+// by the host shell, so a predictable name that another local user could
+// pre-create must never be used.
 // ============================================================================
 
 static bool RunHostShellCommand(const std::string& shellCommand, std::string& output, DWORD maxWaitMs) {
     output.clear();
 
-    const wchar_t* tempDir = L"Z:\\tmp\\";
-
     static volatile LONG counter = 0;
     LONG id = InterlockedIncrement(&counter);
     DWORD pid = GetCurrentProcessId();
 
-    wchar_t outPathW[MAX_PATH + 64];
-    wchar_t markerPathW[MAX_PATH + 64];
-    wsprintfW(outPathW, L"%snutid_out_%lu_%ld.tmp", tempDir, pid, id);
-    wsprintfW(markerPathW, L"%snutid_done_%lu_%ld.tmp", tempDir, pid, id);
+    // Random, unpredictable token (96 bits). Falls back to clock/PID mixing
+    // only if the system RNG itself fails, which is not expected.
+    unsigned char rnd[12] = {};
+    if (BCryptGenRandom(nullptr, rnd, (ULONG)sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        ULONGLONG t = GetTickCount64();
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            rnd[i] = (unsigned char)((t >> ((i % 8) * 8)) ^ (pid * 31u + (unsigned)i * 17u + (unsigned)id));
+        }
+    }
+    char tokenBuf[96];
+    {
+        static const char* hexDigits = "0123456789abcdef";
+        char hex[sizeof(rnd) * 2 + 1];
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            hex[i * 2] = hexDigits[(rnd[i] >> 4) & 0xF];
+            hex[i * 2 + 1] = hexDigits[rnd[i] & 0xF];
+        }
+        hex[sizeof(rnd) * 2] = '\0';
+        sprintf(tokenBuf, "%lu_%ld_%s", (unsigned long)pid, (long)id, hex);
+    }
+    const std::string token = tokenBuf;
 
-    DeleteFileW(outPathW);
-    DeleteFileW(markerPathW);
+    auto toWide = [](const std::string& ascii) { return std::wstring(ascii.begin(), ascii.end()); };
+    const std::string scriptName = "nutid_run_" + token + ".sh";
+    const std::string outName    = "nutid_out_" + token + ".tmp";
+    const std::string doneName   = "nutid_done_" + token + ".tmp";
 
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE outFile = CreateFileW(outPathW, GENERIC_WRITE, FILE_SHARE_READ,
-        &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (outFile == INVALID_HANDLE_VALUE) return false;
+    const std::wstring scriptWin = L"Z:\\tmp\\" + toWide(scriptName);
+    const std::wstring outWin    = L"Z:\\tmp\\" + toWide(outName);
+    const std::wstring doneWin   = L"Z:\\tmp\\" + toWide(doneName);
+    const std::string  scriptUnix = "/tmp/" + scriptName;
+    const std::string  outUnix    = "/tmp/" + outName;
+    const std::string  doneUnix   = "/tmp/" + doneName;
 
-    char markerUnixPath[MAX_PATH + 64];
-    sprintf(markerUnixPath, "/tmp/nutid_done_%lu_%ld.tmp", (unsigned long)pid, (long)id);
+    auto cleanup = [&]() {
+        DeleteFileW(scriptWin.c_str());
+        DeleteFileW(outWin.c_str());
+        DeleteFileW(doneWin.c_str());
+    };
 
-    std::string fullCmd = "sh -c \"" + shellCommand + "; touch " + markerUnixPath + "\" ";
-    std::wstring wCmd = Utf8ToWide(fullCmd);
+    // The script: run the command group with stdout+stderr going to the
+    // output file (done by the host shell itself), then create the marker
+    // with a shell builtin (no dependency on any external `touch`).
+    std::string script;
+    script += "#!/bin/sh\n";
+    script += "{\n";
+    script += shellCommand;
+    script += "\n} > " + outUnix + " 2>&1\n";
+    script += ": > " + doneUnix + "\n";
+
+    HANDLE scriptFile = CreateFileW(scriptWin.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (scriptFile == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool wroteOk = WriteFile(scriptFile, script.data(), (DWORD)script.size(), &written, nullptr) &&
+                   written == (DWORD)script.size();
+    if (wroteOk) FlushFileBuffers(scriptFile);
+    CloseHandle(scriptFile);
+    if (!wroteOk) { cleanup(); return false; }
+
+    // Command line is just "sh /tmp/<script>" - no quotes at all. No inherited
+    // handles and no STARTF_USESTDHANDLES: see the FIX note above.
+    std::wstring wCmd = L"sh " + toWide(scriptUnix);
     std::vector<wchar_t> mutableCmd(wCmd.begin(), wCmd.end());
     mutableCmd.push_back(0);
 
-    STARTUPINFOW si = { sizeof(si) };
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = outFile;
-    si.hStdError = outFile;
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
 
-    BOOL ok = CreateProcessW(L"Z:\\bin\\sh", mutableCmd.data(), nullptr, nullptr, TRUE,
+    BOOL ok = CreateProcessW(L"Z:\\bin\\sh", mutableCmd.data(), nullptr, nullptr, FALSE,
         0, nullptr, nullptr, &si, &pi);
-    CloseHandle(outFile);
     if (!ok) {
-        DeleteFileW(outPathW);
+        cleanup();
         return false;
     }
 
     DWORD waited = 0;
     while (waited < maxWaitMs) {
-        if (GetFileAttributesW(markerPathW) != INVALID_FILE_ATTRIBUTES) break;
+        if (GetFileAttributesW(doneWin.c_str()) != INVALID_FILE_ATTRIBUTES) break;
         Sleep(20);
         waited += 20;
     }
     bool completed = (waited < maxWaitMs);
 
-    HANDLE readHandle = CreateFileW(outPathW, GENERIC_READ, FILE_SHARE_READ, nullptr,
+    // The host shell opened the output file itself, so share generously:
+    // never fail the read just because of a sharing-mode mismatch.
+    HANDLE readHandle = CreateFileW(outWin.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (readHandle != INVALID_HANDLE_VALUE) {
-        char buf[8192];
-        DWORD read = 0;
-        if (ReadFile(readHandle, buf, sizeof(buf) - 1, &read, nullptr)) {
-            buf[read] = '\0';
-            output.assign(buf, read);
+        char buf[4096];
+        DWORD got = 0;
+        // Read until EOF (bounded), not just one call: a single ReadFile may
+        // legitimately return fewer bytes than are in the file.
+        while (output.size() < 65536 && ReadFile(readHandle, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            output.append(buf, got);
         }
         CloseHandle(readHandle);
     }
 
-    DeleteFileW(outPathW);
-    DeleteFileW(markerPathW);
+    cleanup();
     if (pi.hProcess) CloseHandle(pi.hProcess);
     if (pi.hThread) CloseHandle(pi.hThread);
 
@@ -759,11 +829,15 @@ static IdentityRecord CollectMacIdentity(bool* gotAny) {
     r.platform = PlatformKind::WineMacOS;
     if (gotAny) *gotAny = false;
 
+    // NOTE: this text is now written into a script FILE that the host shell
+    // runs (see RunHostShellCommand), not passed on a Windows command line, so
+    // it is plain shell text: the awk field separator is the single character
+    // " written as -F'"' (no Windows-level quote escaping any more).
     const char* cmd =
         "echo ===UUID===; "
-        "/usr/sbin/ioreg -d2 -c IOPlatformExpertDevice 2>/dev/null | awk -F'\\\"' '/IOPlatformUUID/{print $(NF-1)}'; "
+        "/usr/sbin/ioreg -d2 -c IOPlatformExpertDevice 2>/dev/null | awk -F'\"' '/IOPlatformUUID/{print $(NF-1)}'; "
         "echo ===SERIAL===; "
-        "/usr/sbin/ioreg -d2 -c IOPlatformExpertDevice 2>/dev/null | awk -F'\\\"' '/IOPlatformSerialNumber/{print $(NF-1)}'; "
+        "/usr/sbin/ioreg -d2 -c IOPlatformExpertDevice 2>/dev/null | awk -F'\"' '/IOPlatformSerialNumber/{print $(NF-1)}'; "
         "echo ===MODEL===; "
         "/usr/sbin/sysctl -n hw.model 2>/dev/null; "
         "echo ===CPU===; "
