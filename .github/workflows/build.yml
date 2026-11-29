@@ -127,6 +127,10 @@ jobs:
           $required = @(
             "icon.ico",
             "UIAssets\\installerpic.jpg",
+            "UIAssets\\ChartCursor32.dll",
+            "UIAssets\\ChartCursor64.dll",
+            "UIAssets\\ChartCursorLoader32.dll",
+            "UIAssets\\ChartCursorLoader64.dll",
             "Assets\\Nutricula.ex4",
             "Assets\\Nutricula.ex5",
             "Assets\\NutriculaLicenseCheck32.dll",
