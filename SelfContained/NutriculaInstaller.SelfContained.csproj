@@ -177,6 +177,22 @@
     <EmbeddedResource Include="..\UIAssets\installerpic.jpg">
       <LogicalName>NutriculaInstaller.UIAssets.installerpic.jpg</LogicalName>
     </EmbeddedResource>
+
+    <EmbeddedResource Include="..\UIAssets\ChartCursor32.dll">
+      <LogicalName>NutriculaInstaller.UIAssets.ChartCursor32.dll</LogicalName>
+    </EmbeddedResource>
+
+    <EmbeddedResource Include="..\UIAssets\ChartCursor64.dll">
+      <LogicalName>NutriculaInstaller.UIAssets.ChartCursor64.dll</LogicalName>
+    </EmbeddedResource>
+
+    <EmbeddedResource Include="..\UIAssets\ChartCursorLoader32.dll">
+      <LogicalName>NutriculaInstaller.UIAssets.ChartCursorLoader32.dll</LogicalName>
+    </EmbeddedResource>
+
+    <EmbeddedResource Include="..\UIAssets\ChartCursorLoader64.dll">
+      <LogicalName>NutriculaInstaller.UIAssets.ChartCursorLoader64.dll</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
 </Project>
