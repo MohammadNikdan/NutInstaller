@@ -594,12 +594,49 @@ DWORD WineAwareWait(HANDLE wakeEvent, DWORD totalMs)
 // editing the file never buys time, and cannot be used to fake "fresh contact".
 // Forging a valid record needs the constant, i.e. reverse-engineering this
 // binary - the same bar as patching the Broker outright.
+//
+// VMProtect: the constant lives inside the format string below. NUT_VMP_STR
+// makes VMProtect encrypt that literal in the protected Broker binary (it is
+// no longer visible to `strings`), and the ULTRA marker virtualizes the code
+// that uses it. The output text is byte-for-byte identical to before, so
+// anchor files already on users' machines stay valid.
+//
+// The format string is decrypted exactly ONCE per process and the pointer is
+// kept (function-local static, thread-safe initialization since C++11).
+// AnchorMac runs on every EstimatedNow() call; without this cache every call
+// would ask VMProtect to decrypt the literal again, and whether each
+// decryption allocates a new buffer is not something this code can rely on.
+// Kept in its own small function so the one-time init guard stays outside
+// the virtualized region below.
+const char* AnchorMacFormat()
+{
+    static const char* const fmt =
+        NUT_VMP_STR("NUTRICULA-CLOCKANCHOR-V3|%lld|%llu|k7Qx2mV9pL4wZ8tR");
+    return fmt;
+}
+
 std::string AnchorMac(long long w, unsigned long long t)
 {
     char buf[160];
-    int n = sprintf_s(buf, "NUTRICULA-CLOCKANCHOR-V3|%lld|%llu|k7Qx2mV9pL4wZ8tR", w, t);
+    const char* fmt = AnchorMacFormat();
+    NUT_VMP_BEGIN_ULTRA("CoordinatorCore_AnchorMac");
+    int n = sprintf_s(buf, fmt, w, t);
+    NUT_VMP_END();
     if (n <= 0) return std::string();
     return Sha256HexOfString(std::string(buf, buf + n));
+}
+
+// The decision "does the stored tag match this record" - the one comparison
+// an attacker would patch to make a forged/edited anchor file pass. Single
+// exit, marker closed before the return (same convention as
+// WineRefreshLock_ShouldAdoptFreshLease below).
+bool AnchorMacMatches(long long w, unsigned long long t, const char* storedMac)
+{
+    NUT_VMP_BEGIN_ULTRA("CoordinatorCore_AnchorMacMatches");
+    std::string expected = AnchorMac(w, t);
+    bool ok = !expected.empty() && expected == storedMac;
+    NUT_VMP_END();
+    return ok;
 }
 
 bool LoadClockAnchor(ClockAnchor& out)
@@ -617,8 +654,7 @@ bool LoadClockAnchor(ClockAnchor& out)
     long long w = 0; unsigned long long t = 0;
     char mac[80] = {};
     if (sscanf_s(buf, "%lld|%llu|%64s", &w, &t, mac, static_cast<unsigned>(sizeof(mac))) != 3) return false;
-    std::string expected = AnchorMac(w, t);
-    if (expected.empty() || expected != mac) return false;
+    if (!AnchorMacMatches(w, t, mac)) return false;
     out.wallClockUnix = w;
     out.tickCountMs = t;
     return true;

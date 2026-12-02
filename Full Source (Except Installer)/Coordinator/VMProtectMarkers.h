@@ -93,9 +93,15 @@
     #define NUT_VMP_BEGIN_ULTRA(name)    VMProtectBeginUltra(name)
     #define NUT_VMP_BEGIN_MUTATION(name) VMProtectBeginMutation(name)
     #define NUT_VMP_END()                VMProtectEnd()
+    // Compile-time string literal that VMProtect encrypts inside the final
+    // binary (decrypted only at the moment of use). Only effective after the
+    // output is processed in the VMProtect app; before that it just returns
+    // the same plain text.
+    #define NUT_VMP_STR(literal)         VMProtectDecryptStringA(literal)
 #else
     #define NUT_VMP_BEGIN(name)          do { } while (0)
     #define NUT_VMP_BEGIN_ULTRA(name)    do { } while (0)
     #define NUT_VMP_BEGIN_MUTATION(name) do { } while (0)
     #define NUT_VMP_END()                do { } while (0)
+    #define NUT_VMP_STR(literal)         (literal)
 #endif
