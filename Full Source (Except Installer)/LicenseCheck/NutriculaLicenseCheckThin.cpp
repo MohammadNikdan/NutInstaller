@@ -314,6 +314,33 @@ inline void SetHandshakeState(unsigned long long tick, unsigned long long token)
     g_hsTokenObfuscated.store(token ^ TokenMask());
 }
 
+// AWAKE-time clock (2026, fix for "-2 after sleep / power-off"). GetTickCount64()
+// keeps counting while the machine sleeps or hibernates, so every window below
+// that is meant as "how long since an in-process event" used to expire during a
+// night's sleep and the EA was removed on wake. QueryUnbiasedInterruptTime()
+// excludes sleep/hibernation, ignores the user's clock and the Windows time
+// service, and cannot be set from user mode. Sleeping therefore gives nobody
+// anything: every window below only ever advances while the machine is awake.
+// Resolved at run time; if unavailable it falls back to GetTickCount64() (the
+// previous, stricter behaviour).
+inline unsigned long long NutAwakeMs()
+{
+    typedef BOOL (WINAPI *QueryUnbiasedFn)(PULONGLONG);
+    static QueryUnbiasedFn const fn = []() -> QueryUnbiasedFn
+    {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (!k) return nullptr;
+        FARPROC p = GetProcAddress(k, "QueryUnbiasedInterruptTime");
+        return reinterpret_cast<QueryUnbiasedFn>(reinterpret_cast<void*>(p));
+    }();
+    if (fn)
+    {
+        ULONGLONG units100ns = 0;
+        if (fn(&units100ns)) return static_cast<unsigned long long>(units100ns / 10000ULL);
+    }
+    return GetTickCount64();
+}
+
 // The handshake must be renewed at least this often (the EA re-runs it on its
 // timer). Generous window so a slow timer never breaks a genuine EA, while a
 // one-time memory patch of the token still lapses on its own.
@@ -383,8 +410,9 @@ inline bool HandshakeValid()
     unsigned long long tick = g_hsTickObfuscated.load() ^ TickMask();
     if (tick == 0) return false;               // never handshaked this process
     if ((g_hsTokenObfuscated.load() ^ TokenMask()) == 0) return false;
-    unsigned long long now = GetTickCount64();
-    return (now - tick) <= NUT_HS_VALID_MS;     // monotonic clock, no wall-clock dependency
+    unsigned long long now = NutAwakeMs();
+    if (now < tick) return false;               // cannot happen for a value stored by this process; never trust it
+    return (now - tick) <= NUT_HS_VALID_MS;     // awake-time clock: monotonic, no wall-clock dependency, sleep does not count
 }
 
 // Full anti-tamper reverification (debugger detection + rate-limited
@@ -2778,7 +2806,7 @@ __attribute__((noinline)) int CoreIntegrityStatus() {
         // A zero-tolerance problem (bad signature, missing key) is -2 at once.
         if (g_pollEverCompleted.load() && !g_lastPollOutcomeOk.load()) return -2;
         unsigned long long zero = 0;
-        const unsigned long long nowMs = GetTickCount64();
+        const unsigned long long nowMs = NutAwakeMs();
         g_waitStartTickMs.compare_exchange_strong(zero, nowMs);
         if (nowMs - g_waitStartTickMs.load() > NUT_WAIT_MAX_MS) return -2; // never answered in time
         return -1;                                                          // still connecting - keep waiting
@@ -8489,6 +8517,21 @@ unsigned long long g_verifiedLicenseExpiresAt = 0; // parsed from canonical, 0 =
 std::string g_verifiedMachineId;
 std::string g_verifiedDeviceKeyHash;
 unsigned long long g_verifiedRequestedAt = 0;
+// 2026 (sleep fix): age of the cached canonical is measured in AWAKE time from
+// the moment it was first accepted. At acceptance it must still pass the normal
+// wall-clock test (a NEW canonical has to be <= MAX_CANONICAL_AGE_SEC old, as
+// before); afterwards only time the machine is awake adds to its age, so a
+// night's sleep no longer turns the very same, already accepted canonical into
+// a "replay". Re-delivery of the SAME canonical never restarts this baseline.
+unsigned long long g_verifiedAgeAtAcceptSec = 0;
+unsigned long long g_verifiedAcceptAwakeMs = 0;
+// Caller must hold g_verifiedCacheMutex.
+inline unsigned long long VerifiedCanonicalAgeSecLocked()
+{
+    const unsigned long long now = NutAwakeMs();
+    const unsigned long long extraMs = (now >= g_verifiedAcceptAwakeMs) ? (now - g_verifiedAcceptAwakeMs) : 0ULL;
+    return g_verifiedAgeAtAcceptSec + extraMs / 1000ULL;
+}
 
 // Pulls "license_expires_at=" out of a pipe-delimited canonical string - a
 // minimal, local parse (not the full LicenseProtocol parser, which lives in
@@ -9166,8 +9209,7 @@ int AntiTamperCheckedTier(int rawTier)
             result = TIER_FAILED;
         }
         else if (g_verifiedRequestedAt == 0 ||
-                 (nowForCheck > g_verifiedRequestedAt &&
-                  (nowForCheck - g_verifiedRequestedAt) > MAX_CANONICAL_AGE_SEC))
+                 VerifiedCanonicalAgeSecLocked() > MAX_CANONICAL_AGE_SEC)
         {
             // A canonical this old is a replay, not a current licence. The
             // Coordinator refreshes roughly hourly and abandons a licensed
@@ -9695,7 +9737,7 @@ extern "C" __declspec(dllexport) void __cdecl Pavo_Sync_85()
         // not minutes).
         unsigned long long lastVerifiedTick = g_lastVerifiedTierTickMs.load();
         bool countsTowardPipeFailStreak = true;
-        if (lastVerifiedTick != 0 && (GetTickCount64() - lastVerifiedTick) > static_cast<unsigned long long>(STALE_COORDINATOR_DEGRADE_SECONDS) * 1000ULL)
+        if (lastVerifiedTick != 0 && (NutAwakeMs() - lastVerifiedTick) > static_cast<unsigned long long>(STALE_COORDINATOR_DEGRADE_SECONDS) * 1000ULL)
         {
             NUT_PipeDiag("DLL_21", "Pavo_Sync_85: QueryCoordinatorStatus failed AND stale-coordinator degrade window exceeded - forcing TIER_FAILED");
             SetTier(TIER_FAILED); // 2026 rule: no silent 2 -> 1 downgrade; only license expiry may do that
@@ -9874,9 +9916,27 @@ extern "C" __declspec(dllexport) void __cdecl Pavo_Sync_85()
             // old, so only the "too old" direction is a failure. No skew
             // allowance is written here on purpose: adding one would be a
             // condition that can never fail, which is worse than no check.
-            const bool freshEnough = canonicalRequestedAt != 0 &&
-                (nowBeforeThisAnswer <= canonicalRequestedAt ||
-                 (nowBeforeThisAnswer - canonicalRequestedAt) <= MAX_CANONICAL_AGE_SEC);
+            //
+            // 2026 (sleep fix): the Broker re-delivers its current canonical on every
+            // poll. If it is the very canonical this process already accepted, its age
+            // is the awake-time age (see g_verifiedAgeAtAcceptSec) - the wall-clock
+            // test was already passed when it arrived. Any DIFFERENT canonical still
+            // has to pass the wall-clock test exactly as before.
+            bool freshEnough;
+            {
+                std::lock_guard<NutMutex> lock(g_verifiedCacheMutex);
+                if (canonicalRequestedAt != 0 && canonicalRequestedAt == g_verifiedRequestedAt &&
+                    g_verifiedTierClaim == TIER_LICENSED)
+                {
+                    freshEnough = VerifiedCanonicalAgeSecLocked() <= MAX_CANONICAL_AGE_SEC;
+                }
+                else
+                {
+                    freshEnough = canonicalRequestedAt != 0 &&
+                        (nowBeforeThisAnswer <= canonicalRequestedAt ||
+                         (nowBeforeThisAnswer - canonicalRequestedAt) <= MAX_CANONICAL_AGE_SEC);
+                }
+            }
 
             if (!boundToThisMachine || !freshEnough)
             {
@@ -9916,7 +9976,7 @@ extern "C" __declspec(dllexport) void __cdecl Pavo_Sync_85()
             // then publish the raw tier. A reader that sees raw tier
             // TIER_LICENSED must never find a stale cache, because a failed
             // re-verification now means -2 (not just a brief FREE blip).
-            g_lastVerifiedTierTickMs.store(GetTickCount64());
+            g_lastVerifiedTierTickMs.store(NutAwakeMs());
             {
                 std::lock_guard<NutMutex> lock(g_verifiedCacheMutex);
                 g_verifiedCanonical = canonical;
@@ -9925,6 +9985,14 @@ extern "C" __declspec(dllexport) void __cdecl Pavo_Sync_85()
                 g_verifiedLicenseExpiresAt = ParseLicenseExpiresAt(canonical);
                 g_verifiedMachineId = canonicalMachineId;
                 g_verifiedDeviceKeyHash = canonicalDeviceKeyHash;
+                if (g_verifiedRequestedAt != canonicalRequestedAt)
+                {
+                    // New canonical (it passed the wall-clock age test above): start its
+                    // awake-time age here. The same canonical again keeps its baseline.
+                    g_verifiedAgeAtAcceptSec =
+                        (nowBeforeThisAnswer > canonicalRequestedAt) ? (nowBeforeThisAnswer - canonicalRequestedAt) : 0ULL;
+                    g_verifiedAcceptAwakeMs = NutAwakeMs();
+                }
                 g_verifiedRequestedAt = canonicalRequestedAt;
             }
             SetTier(TIER_LICENSED);
@@ -10053,6 +10121,18 @@ extern "C" __declspec(dllexport) void __cdecl Pavo_Sync_85()
         // one. Not a failure of anything - g_tier is correctly left at its
         // current value (TIER_FREE by default).
         NUT_PipeDiag("DLL_35", "Pavo_Sync_85: no verified response available yet (canonicalLen/signatureLen==0, tier not FAILED/FILE_LOCKED/confirmed-FREE) - idle, g_tier left untouched");
+        // 2026 (sleep fix): the Broker may now answer "still connecting" for a few
+        // minutes after boot/wake. That must never extend what this process already
+        // holds beyond the same awake-time window a dead Broker gets (DLL_21).
+        {
+            const unsigned long long lastVerifiedTick = g_lastVerifiedTierTickMs.load();
+            if (lastVerifiedTick != 0 &&
+                (NutAwakeMs() - lastVerifiedTick) > static_cast<unsigned long long>(STALE_COORDINATOR_DEGRADE_SECONDS) * 1000ULL)
+            {
+                NUT_PipeDiag("DLL_39", "Pavo_Sync_85: no verified response AND awake-time window since last verified answer exceeded - forcing TIER_FAILED");
+                SetTier(TIER_FAILED);
+            }
+        }
         g_lastPollOutcomeOk.store(true);
     }
 
@@ -11135,7 +11215,7 @@ extern "C" __declspec(dllexport) int __cdecl Indus_Auth_86(long long nonce, long
     g_hsLastAttemptOk.store(ok);
     if (ok)
     {
-        unsigned long long tick = GetTickCount64();
+        unsigned long long tick = NutAwakeMs();
         SetHandshakeState(tick == 0 ? 1ULL : tick, expected == 0 ? 1ULL : expected);
         return 1;
     }
