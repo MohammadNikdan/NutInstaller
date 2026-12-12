@@ -481,7 +481,56 @@ struct ClockAnchor
 {
     long long wallClockUnix = 0;      // last server-verified "now", in Unix seconds
     unsigned long long tickCountMs = 0; // GetTickCount64() at the moment that was recorded
+    // Awake time (QueryUnbiasedInterruptTime, ms) at the same moment, when the
+    // record carries it (second line of the file, own MAC). hasAwake=false for
+    // records written by an older Broker: they simply earn no sleep credit.
+    unsigned long long awakeMs = 0;
+    bool hasAwake = false;
 };
+
+// ============================================================================
+// Awake time and sleep evidence (2026 - fix for "-2 after sleep / power-off").
+//
+// GetTickCount64() INCLUDES time spent asleep/hibernating (Microsoft docs), so
+// "silence since the last genuine server answer" measured with it or with the
+// wall clock also counts hours in which the machine was simply off the air.
+// QueryUnbiasedInterruptTime() EXCLUDES sleep/hibernation, is not affected by
+// the user's clock or the Windows time service, and cannot be set from user
+// mode. Within ONE boot session, (tick delta) - (awake delta) is therefore the
+// time the machine provably spent asleep - clock independent and monotonic.
+//
+// Sleep earns credit only through that evidence: an edited clock, an End-Task
+// of this process, or a restart never produce any (same boot = exact maths,
+// different boot = no evidence at all). On any doubt the credit is 0, i.e. the
+// previous strict behaviour. Wine/old systems: if the function is missing or
+// behaves like the biased counter, the credit simply stays 0.
+// ============================================================================
+unsigned long long QueryAwakeMs()
+{
+    typedef BOOL (WINAPI *QueryUnbiasedFn)(PULONGLONG);
+    static QueryUnbiasedFn const fn = []() -> QueryUnbiasedFn
+    {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (!k) return nullptr;
+        FARPROC p = GetProcAddress(k, "QueryUnbiasedInterruptTime");
+        return reinterpret_cast<QueryUnbiasedFn>(reinterpret_cast<void*>(p));
+    }();
+    if (fn)
+    {
+        ULONGLONG units100ns = 0;
+        if (fn(&units100ns)) return static_cast<unsigned long long>(units100ns / 10000ULL);
+    }
+    return GetTickCount64();
+}
+
+// A cached canonical older than this is not handed to the DLL as a licensed
+// answer: the DLL (MAX_CANONICAL_AGE_SEC = 1 h there, measured with ITS clock)
+// would reject it as a replay and the EA would be removed although the silence
+// itself is tolerated. 5 minutes below the DLL's limit so a few seconds of clock
+// difference between Broker and DLL can never turn a canonical the Broker still
+// publishes into one the DLL refuses. This only WITHHOLDS an answer earlier - it
+// can never grant anything, and the DLL's own limits are unchanged.
+constexpr long long CANONICAL_PUBLISH_MAX_AGE_SEC = 55 * 60;
 
 std::wstring GetClockAnchorFilePathW()
 {
@@ -639,6 +688,36 @@ bool AnchorMacMatches(long long w, unsigned long long t, const char* storedMac)
     return ok;
 }
 
+// Authentication of the awake-time line (second line of the anchor file). Bound
+// to w and t, so it cannot be moved onto another record. Same secret and same
+// VMProtect treatment as the first line; a different tag.
+const char* AnchorAwakeMacFormat()
+{
+    static const char* const fmt =
+        NUT_VMP_STR("NUTRICULA-CLOCKANCHOR-AWAKE-V1|%lld|%llu|%llu|k7Qx2mV9pL4wZ8tR");
+    return fmt;
+}
+
+std::string AnchorAwakeMac(long long w, unsigned long long t, unsigned long long u)
+{
+    char buf[200];
+    const char* fmt = AnchorAwakeMacFormat();
+    NUT_VMP_BEGIN_ULTRA("CoordinatorCore_AnchorAwakeMac");
+    int n = sprintf_s(buf, fmt, w, t, u);
+    NUT_VMP_END();
+    if (n <= 0) return std::string();
+    return Sha256HexOfString(std::string(buf, buf + n));
+}
+
+bool AnchorAwakeMacMatches(long long w, unsigned long long t, unsigned long long u, const char* storedMac)
+{
+    NUT_VMP_BEGIN_ULTRA("CoordinatorCore_AnchorAwakeMacMatches");
+    std::string expected = AnchorAwakeMac(w, t, u);
+    bool ok = !expected.empty() && expected == storedMac;
+    NUT_VMP_END();
+    return ok;
+}
+
 bool LoadClockAnchor(ClockAnchor& out)
 {
     std::wstring path = GetClockAnchorFilePathW();
@@ -646,17 +725,34 @@ bool LoadClockAnchor(ClockAnchor& out)
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    char buf[256] = {};
+    char buf[512] = {};
     DWORD readBytes = 0;
     bool ok = ReadFile(h, buf, sizeof(buf) - 1, &readBytes, nullptr) != 0;
     CloseHandle(h);
     if (!ok || readBytes == 0) return false;
     long long w = 0; unsigned long long t = 0;
     char mac[80] = {};
+    // Line 1 ("w|t|mac") is byte-for-byte the format every earlier Broker wrote
+    // and reads (%64s stops at the newline), so mixed versions keep working.
     if (sscanf_s(buf, "%lld|%llu|%64s", &w, &t, mac, static_cast<unsigned>(sizeof(mac))) != 3) return false;
     if (!AnchorMacMatches(w, t, mac)) return false;
     out.wallClockUnix = w;
     out.tickCountMs = t;
+    out.awakeMs = 0;
+    out.hasAwake = false;
+    // Line 2 ("u|mac2"): optional. Missing, edited or not matching = no sleep credit.
+    const char* nl = strchr(buf, '\n');
+    if (nl)
+    {
+        unsigned long long u = 0;
+        char mac2[80] = {};
+        if (sscanf_s(nl + 1, "%llu|%64s", &u, mac2, static_cast<unsigned>(sizeof(mac2))) == 2 &&
+            AnchorAwakeMacMatches(w, t, u, mac2))
+        {
+            out.awakeMs = u;
+            out.hasAwake = true;
+        }
+    }
     return true;
 }
 
@@ -666,10 +762,21 @@ void SaveClockAnchor(const ClockAnchor& anchor)
     if (path.empty()) return;
     std::string mac = AnchorMac(anchor.wallClockUnix, anchor.tickCountMs);
     if (mac.empty()) return;
-    char buf[256] = {};
+    char buf[512] = {};
     int len = sprintf_s(buf, "%lld|%llu|%s", anchor.wallClockUnix, anchor.tickCountMs, mac.c_str());
     if (len <= 0) return;
-    WriteLicenseFileAtomic(path, std::string(buf, buf + len));
+    std::string content(buf, buf + len);
+    if (anchor.hasAwake)
+    {
+        std::string mac2 = AnchorAwakeMac(anchor.wallClockUnix, anchor.tickCountMs, anchor.awakeMs);
+        if (!mac2.empty())
+        {
+            char line2[256] = {};
+            int len2 = sprintf_s(line2, "\n%llu|%s", anchor.awakeMs, mac2.c_str());
+            if (len2 > 0) content.append(line2, line2 + len2);
+        }
+    }
+    WriteLicenseFileAtomic(path, content);
 }
 
 // Called after every genuinely signature-verified server response
@@ -687,6 +794,8 @@ void UpdateClockAnchor(long long serverWallClock)
     ClockAnchor fresh;
     fresh.wallClockUnix = serverWallClock;
     fresh.tickCountMs = GetTickCount64();
+    fresh.awakeMs = QueryAwakeMs();
+    fresh.hasAwake = true;
     SaveClockAnchor(fresh);
 }
 
@@ -749,6 +858,26 @@ long long EstimatedNow()
     return estimated;
 }
 
+// Seconds of silence since the anchor, as of nowSec, minus the time the machine
+// provably slept since the anchor was written (same boot session only). The
+// credit can never exceed the silence itself and is 0 whenever the evidence is
+// missing or inconsistent (record from an older Broker, a different boot, any
+// counter going backwards).
+long long SilenceSecAt(const ClockAnchor& a, long long nowSec)
+{
+    long long silence = nowSec - a.wallClockUnix;
+    if (silence <= 0 || !a.hasAwake) return silence;
+    const unsigned long long t1 = GetTickCount64();
+    const unsigned long long u1 = QueryAwakeMs();
+    if (t1 < a.tickCountMs || u1 < a.awakeMs) return silence;   // different boot / odd counters: no evidence
+    const unsigned long long dT = t1 - a.tickCountMs;
+    const unsigned long long dU = u1 - a.awakeMs;
+    if (dT <= dU) return silence;
+    long long sleptSec = static_cast<long long>((dT - dU) / 1000ULL);
+    if (sleptSec > silence) sleptSec = silence;
+    return silence - sleptSec;
+}
+
 // Called after a round in which NO genuine server answer arrived. True = the
 // install may keep its last verdict for now, false = it must become -2.
 // Strictly: a VALID anchor exists AND the last genuine answer is not older than
@@ -757,11 +886,15 @@ long long EstimatedNow()
 // at once. Deliberately NO grace period (project owner's decision): any
 // purely local grace could be repeated by someone who controls the machine,
 // and no local state can prevent that without a server round trip.
+//
+// 2026: "silence" no longer counts time the machine PROVABLY spent asleep (see
+// SilenceSecAt). Everything else - clock edits, deleting/editing the anchor,
+// restarting this process, a reboot - earns nothing, exactly as before.
 bool SilenceStillTolerated(long long maxSilenceSec)
 {
     ClockAnchor a;
     if (!LoadClockAnchor(a)) return false;
-    return (EstimatedNow() - a.wallClockUnix) <= maxSilenceSec;
+    return SilenceSecAt(a, EstimatedNow()) <= maxSilenceSec;
 }
 
 // While a failed round is still tolerated, never schedule the next attempt
@@ -771,7 +904,7 @@ long long ClampToSilenceDeadline(long long delaySec, long long maxSilenceSec)
 {
     ClockAnchor a;
     if (!LoadClockAnchor(a)) return delaySec;
-    long long until = (a.wallClockUnix + maxSilenceSec) - EstimatedNow() + 1;
+    long long until = maxSilenceSec - SilenceSecAt(a, EstimatedNow()) + 1;
     if (until < 5) until = 5;
     return delaySec < until ? delaySec : until;
 }
@@ -2054,7 +2187,7 @@ void CoordinatorCore::WorkerLoop()
                     // Trust clock first (decides whether this failed round is tolerated).
                     ClockAnchor freeAnchor;
                     bool haveFreeAnchor = LoadClockAnchor(freeAnchor);
-                    long long silenceSec = haveFreeAnchor ? (EstimatedNow() - freeAnchor.wallClockUnix) : -1;
+                    long long silenceSec = haveFreeAnchor ? SilenceSecAt(freeAnchor, EstimatedNow()) : -1;
                     const bool freeTolerated = SilenceStillTolerated(FREE_MAX_SERVER_SILENCE_SEC);
 
                     // Attempt clock: doubling back-off with jitter (clamped so a
@@ -2181,7 +2314,7 @@ void CoordinatorCore::WorkerLoop()
             // missing one means somebody removed it, and deleting it must never
             // lift the silence cap. Strict: not within tolerance.
             bool withinServerSilenceTolerance = haveSilenceAnchor &&
-                ((now - silenceAnchor.wallClockUnix) <= MAX_SERVER_SILENCE_SEC);
+                (SilenceSecAt(silenceAnchor, now) <= MAX_SERVER_SILENCE_SEC);
             bool localLeaseStillGood = local.hasLease && !local.licenseCurrentlyExpired && withinServerSilenceTolerance;
             long finalStable = localLeaseStillGood ? TIER_LICENSED : TIER_FAILED;
             std::string finalCanonical = localLeaseStillGood ? local.canonical : std::string();
@@ -2535,6 +2668,31 @@ void CoordinatorCore::WorkerLoop()
                 }
             }
 
+            // "Still connecting" instead of a licensed answer or -2 (2026, fix for
+            // "-2 after sleep / power-off"). Only when NO server answer arrived this
+            // round and the lease itself is intact:
+            // the cached canonical is too old for the DLL to accept as a NEW answer
+            // (it would reject it as a replay and the EA would be removed although
+            // the silence is tolerated). The published state carries NO canonical,
+            // so it grants nothing; any state the DLL already holds stays bounded by
+            // its own existing windows. No threshold is changed.
+            bool publishWaiting = false;
+            if (!gotServerDecision)
+            {
+                if (finalStable == TIER_LICENSED && !finalCanonical.empty() && finalCanonical == local.canonical &&
+                    local.requestedAt != 0 &&
+                    (EstimatedNow() - static_cast<long long>(local.requestedAt)) > CANONICAL_PUBLISH_MAX_AGE_SEC)
+                {
+                    publishWaiting = true;
+                }
+                if (publishWaiting)
+                {
+                    finalStable = TIER_LICENSED;
+                    finalCanonical.clear();
+                    finalSignatureB64.clear();
+                }
+            }
+
             // -2 reporting for a server-decided -2 that is not artifact_mismatch
             // (that one is already logged by license_check.php with full
             // context): signature_invalid, challenge_* once the soft-reject
@@ -2614,7 +2772,7 @@ void CoordinatorCore::WorkerLoop()
             }
 
             m_state.tier.store(finalStable);
-            m_state.pending.store(PENDING_IDLE);
+            m_state.pending.store(publishWaiting ? PENDING_COMM_FAIL_RETRYING : PENDING_IDLE);
             {
                 std::lock_guard<std::mutex> lock(m_state.resultMutex);
                 m_state.lastCanonical = finalCanonical;
